@@ -1,0 +1,119 @@
+name: Fork auto release
+
+# Sync fork / gh repo sync 更新 main 后发布新版本；已完整发布的版本跳过。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 检查源码版本及已有 Release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess
+          source = pathlib.Path('src/app.h').read_text()
+          version = re.search(r'#define\s+UURE_VERSION\s+"([^"]+)"', source).group(1)
+          if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+              raise SystemExit(f'无效版本号：{version}')
+          tag = f'v{version}'
+          response = subprocess.run(
+              ['gh', 'api', f'repos/{os.environ["GITHUB_REPOSITORY"]}/releases/tags/{tag}'],
+              capture_output=True, text=True)
+          publish = True
+          if response.returncode == 0:
+              release = json.loads(response.stdout)
+              names = {asset['name'] for asset in release['assets']}
+              required = {f'uu-enhance-installer-{version}.exe', 'version.dll', 'SHA256SUMS.txt'}
+              publish = release['draft'] or not required.issubset(names)
+          elif 'HTTP 404' not in response.stderr:
+              raise SystemExit(response.stderr)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'tag={tag}', file=output)
+              print(f'publish={str(publish).lower()}', file=output)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'版本：{tag}。' + ('构建并发布。' if publish else '已完整发布，跳过重复构建。'), file=summary)
+          PY
+
+  release:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 UPX
+        run: choco install upx -y
+      - name: 配置 Windows x64 Release
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: 构建
+        run: cmake --build build --config Release
+      - name: 校验产物并生成 SHA256
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $exe = "build/Release/uu-enhance-installer-$version.exe"
+          $dll = 'build/Release/version.dll'
+          foreach ($file in @($exe, $dll)) {
+            if (-not (Test-Path -LiteralPath $file)) { throw "缺少产物：$file" }
+            if ((Get-Item -LiteralPath $file).VersionInfo.ProductVersion -ne $version) {
+              throw "产物版本不一致：$file"
+            }
+          }
+          $lines = Get-FileHash -Algorithm SHA256 -LiteralPath $exe, $dll | ForEach-Object {
+            '{0}  {1}' -f $_.Hash.ToLowerInvariant(), [IO.Path]::GetFileName($_.Path)
+          }
+          [IO.File]::WriteAllLines("$pwd/build/Release/SHA256SUMS.txt", $lines, [Text.UTF8Encoding]::new($false))
+          $notes = @(
+            "UU 远程增强 Windows x64 $version。",
+            '',
+            "源码提交：$env:GITHUB_SHA。",
+            '',
+            "- uu-enhance-installer-$version.exe：安装/卸载程序，内嵌 DLL。",
+            '- version.dll：供手动安装使用。',
+            '- SHA256SUMS.txt：文件校验和。',
+            '',
+            '适配版本和使用方法见仓库 README。'
+          )
+          [IO.File]::WriteAllLines("$pwd/build/Release/RELEASE_NOTES.md", $notes, [Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-release
+          path: |
+            build/Release/uu-enhance-installer-*.exe
+            build/Release/version.dll
+            build/Release/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: 发布本仓库 Release
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $assets = @("build/Release/uu-enhance-installer-$version.exe", 'build/Release/version.dll', 'build/Release/SHA256SUMS.txt')
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @assets --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --notes-file build/Release/RELEASE_NOTES.md --draft=false --latest
+          } else {
+            gh release create $env:TAG @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title $env:TAG --notes-file build/Release/RELEASE_NOTES.md --latest
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
