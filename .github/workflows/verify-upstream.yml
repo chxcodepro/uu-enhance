@@ -1,0 +1,31 @@
+name: Verify upstream merge
+on:
+  push:
+    branches: [sync/upstream-2026-12-07]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure Windows x64 Release
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build DLL and installer
+        run: cmake --build build --config Release
+      - name: Check artifact versions
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path src/app.h -Pattern '#define\s+UURE_VERSION\s+"([^"]+)"').Matches[0].Groups[1].Value
+          foreach ($file in @("build/Release/version.dll", "build/Release/uu-enhance-installer-$version.exe")) {
+            if (-not (Test-Path -LiteralPath $file)) { throw "Missing artifact: $file" }
+            if ((Get-Item -LiteralPath $file).VersionInfo.ProductVersion -ne $version) { throw "Version mismatch: $file" }
+          }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: upstream-verification-windows
+          path: |
+            build/Release/version.dll
+            build/Release/uu-enhance-installer-*.exe
+          if-no-files-found: error
